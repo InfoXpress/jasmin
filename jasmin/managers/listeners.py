@@ -136,8 +136,7 @@ class SMPPClientSMListener:
         try:
             msgid = message.content.properties['message-id']
             SubmitSmPDU = pickle.loads(message.content.body)
-
-            self.submit_sm_q.get().addCallback(self.submit_sm_callback).addErrback(self.submit_sm_errback)
+            current_submit_sm_q = self.submit_sm_q
 
             self.log.debug("Callbacked a submit_sm with a SubmitSmPDU[%s] (?): %s", msgid, SubmitSmPDU)
 
@@ -169,6 +168,12 @@ class SMPPClientSMListener:
                     yield qos.slow_down(qos_slow_down)
 
                 self.qos_last_submit_sm_at = datetime.now()
+
+            # Admit one successor only after this message passes the throughput
+            # gate. Keep using the queue that delivered this callback so a
+            # concurrent connector restart cannot redirect the chain.
+            current_submit_sm_q.get().addCallback(self.submit_sm_callback).addErrback(
+                self.submit_sm_errback)
 
             # Verify if message is a SubmitSm PDU
             if isinstance(SubmitSmPDU, SubmitSM) is False:

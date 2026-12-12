@@ -3,6 +3,7 @@ import datetime
 import sys
 import time
 import logging
+import os
 from logging.handlers import TimedRotatingFileHandler
 
 from twisted.internet import defer
@@ -19,6 +20,13 @@ from .content import SubmitSmContent
 from .listeners import SMPPClientSMListener
 
 LOG_CATEGORY = "jasmin-pb-client-mgmt"
+
+
+def _positive_int_env(name, default):
+    value = int(os.environ.get(name, str(default)))
+    if value < 1:
+        raise ValueError('%s must be positive' % name)
+    return value
 
 
 class ConfigProfileLoadingError(Exception):
@@ -199,9 +207,16 @@ class SMPPClientManagerPB(pb.Avatar):
 
                 # Start it if it's service where started when persisted
                 if loadedConnector['service_status'] == 1:
-                    startRet = yield self.perspective_connector_start(loadedConnector['id'])
-                    if not startRet:
-                        self.log.error('Error starting connector %s', loadedConnector['id'])
+                    # A connector waiting on an unavailable SMSC must not prevent
+                    # the remaining persisted definitions from being restored.
+                    cid = loadedConnector['id']
+                    startDeferred = self.perspective_connector_start(cid)
+                    startDeferred.addCallback(
+                        lambda startRet, connector_id=cid: startRet or self.log.error(
+                            'Error starting connector %s', connector_id))
+                    startDeferred.addErrback(
+                        lambda failure, connector_id=cid: self.log.error(
+                            'Error starting connector %s: %s', connector_id, failure))
 
             # Set persistance state to True
             self.persisted = True
@@ -240,9 +255,6 @@ class SMPPClientManagerPB(pb.Avatar):
         if self.amqpBroker.connected == False:
             self.log.error('AMQP Broker channel is not yet ready')
             defer.returnValue(False)
-
-        # Fix prefetch limit per consumer to 1 to get correct throttling
-        yield self.amqpBroker.chan.basic_qos(prefetch_count=1)
 
         # Declare queues
         # First declare the messaging exchange (has no effect if its already declared)
@@ -296,12 +308,7 @@ class SMPPClientManagerPB(pb.Avatar):
         if connector is None:
             self.log.error('Trying to remove a connector with an unknown cid: %s', cid)
             defer.returnValue(False)
-        if connector['service'].running == 1:
-            self.log.debug('Stopping service for connector [%s] before removing it', cid)
-            connector['service'].stopService()
-
-        # Stop the queue consumer
-        self.log.debug('Stopping submit_sm_q consumer in connector [%s]', cid)
+        # Stop the queue consumer and await service disconnect before removal.
         yield self.perspective_connector_stop(cid)
 
         if self.delConnector(cid):
@@ -360,7 +367,7 @@ class SMPPClientManagerPB(pb.Avatar):
                 connector['service'].SMPPClientFactory.getSessionState())
             defer.returnValue(False)
 
-        connector['service'].startService()
+        yield connector['service'].startService()
 
         # Start the queue consumer
         self.log.debug('Starting submit_sm_q consumer in connector [%s]', cid)
@@ -377,7 +384,22 @@ class SMPPClientManagerPB(pb.Avatar):
             # Stop the queue consumer if any
             if connector['consumer_tag'] is not None:
                 self.log.debug('Stopping submit_sm_q consumer in connector [%s]', cid)
-                yield self.amqpBroker.chan.basic_cancel(consumer_tag=connector['consumer_tag'])
+                old_consumer_tag = connector['consumer_tag']
+                old_submit_sm_q = connector['submit_sm_q']
+                yield self.amqpBroker.chan.basic_cancel(consumer_tag=old_consumer_tag)
+                if old_submit_sm_q is not None:
+                    old_submit_sm_q.close()
+                self.amqpBroker.client.queues.pop(old_consumer_tag, None)
+                connector['sm_listener'].setSubmitSmQ(None)
+                connector['consumer_tag'] = None
+                connector['submit_sm_q'] = None
+
+            # RabbitMQ applies non-global QoS per consumer.
+            prefetch = _positive_int_env('SMPP_CLIENT_PREFETCH', 200)
+            inflight = _positive_int_env('SMPP_CLIENT_INFLIGHT', 100)
+            if inflight > prefetch:
+                raise ValueError('SMPP_CLIENT_INFLIGHT must not exceed SMPP_CLIENT_PREFETCH')
+            yield self.amqpBroker.chan.basic_qos(prefetch_count=prefetch)
 
             # Start a new consumer
             yield self.amqpBroker.chan.basic_consume(queue=submit_sm_queue,
@@ -389,17 +411,22 @@ class SMPPClientManagerPB(pb.Avatar):
         submit_sm_q = yield self.amqpBroker.client.queue(consumerTag)
         self.log.info('%s is consuming from queue: %s', consumerTag, submit_sm_queue)
 
-        # Set callbacks for every consumed message from submit_sm_queue queue
-        d = submit_sm_q.get()
-        d.addCallback(connector['sm_listener'].submit_sm_callback).addErrback(
-            connector['sm_listener'].submit_sm_errback)
-
-        self.log.info('Started connector [%s]', cid)
-
-        # Set connector data
+        # Set connector data before get(), which may fire synchronously for
+        # buffered deliveries.
         connector['sm_listener'].setSubmitSmQ(submit_sm_q)
         connector['consumer_tag'] = consumerTag
         connector['submit_sm_q'] = submit_sm_q
+
+        # Seed concurrent chains only when Jasmin's serial throughput gate is
+        # disabled. A configured throughput retains one serial chain.
+        submit_sm_throughput = connector['service'].SMPPClientFactory.config.submit_sm_throughput
+        delivery_chains = inflight if submit_sm_throughput == 0 else 1
+        for unused in range(delivery_chains):
+            d = submit_sm_q.get()
+            d.addCallback(connector['sm_listener'].submit_sm_callback).addErrback(
+                connector['sm_listener'].submit_sm_errback)
+
+        self.log.info('Started connector [%s]', cid)
 
         # Set persistance state to False (pending for persistance)
         self.persisted = False
@@ -421,7 +448,15 @@ class SMPPClientManagerPB(pb.Avatar):
         # Stop the queue consumer
         if connector['consumer_tag'] is not None:
             self.log.debug('Stopping submit_sm_q consumer in connector [%s]', cid)
-            yield self.amqpBroker.chan.basic_cancel(consumer_tag=connector['consumer_tag'])
+            consumer_tag = connector['consumer_tag']
+            submit_sm_q = connector['submit_sm_q']
+            yield self.amqpBroker.chan.basic_cancel(consumer_tag=consumer_tag)
+
+            # Wake pending get calls and force a replacement consumer to use a
+            # new local queue.
+            if submit_sm_q is not None:
+                submit_sm_q.close()
+            self.amqpBroker.client.queues.pop(consumer_tag, None)
 
             # Cleaning
             self.log.debug('Cleaning objects in connector [%s]', cid)
@@ -456,7 +491,7 @@ class SMPPClientManagerPB(pb.Avatar):
         connector['sm_listener'].submit_sm_q = None
 
         # Stop SMPP connector
-        connector['service'].stopService()
+        yield connector['service'].stopService()
 
         self.log.info('Stopped connector [%s]', cid)
 
