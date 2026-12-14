@@ -69,6 +69,12 @@ class DLRThrowerConfig(ConfigFile):
         self.timeout = self._getint('dlr-thrower', 'http_timeout', 30)
         self.retry_delay = self._getint('dlr-thrower', 'retry_delay', 30)
         self.max_retries = self._getint('dlr-thrower', 'max_retries', 3)
+        self.prefetch_count = self._getint('dlr-thrower', 'prefetch_count', 100)
+        self.metrics_interval = self._getint('dlr-thrower', 'metrics_interval', 0)
+        if self.prefetch_count < 1:
+            raise ValueError('dlr-thrower prefetch_count must be positive')
+        if self.metrics_interval < 0:
+            raise ValueError('dlr-thrower metrics_interval cannot be negative')
 
         # #139: need configuration to send deliver_sm instead of data_sm for SMPP delivery receipt
         # 20150521: it seems better to get deliver_sm the default pdu for receipts

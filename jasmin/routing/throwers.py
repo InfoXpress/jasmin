@@ -7,7 +7,7 @@ from enum import Enum
 from logging.handlers import TimedRotatingFileHandler
 
 from twisted.application.service import Service
-from twisted.internet import defer
+from twisted.internet import defer, task
 from twisted.internet import reactor
 from twisted.web.client import Agent
 from txamqp.queue import Closed
@@ -155,6 +155,9 @@ class Thrower(Service):
     def stopService(self):
         Service.stopService(self)
 
+        metrics_loop = getattr(self, '_metrics_loop', None)
+        if metrics_loop is not None and metrics_loop.running:
+            metrics_loop.stop()
         self.clearAllTimers()
 
     @defer.inlineCallbacks
@@ -174,6 +177,10 @@ class Thrower(Service):
         yield self.amqpBroker.chan.queue_bind(queue=self.queueName,
                                               exchange=self.exchangeName,
                                               routing_key=self.routingKey)
+        prefetch_count = getattr(self.config, 'prefetch_count', None)
+        if prefetch_count is not None:
+            yield self.amqpBroker.chan.basic_qos(prefetch_count=prefetch_count)
+            self.log.info('AMQP prefetch count set to %s', prefetch_count)
         yield self.amqpBroker.chan.basic_consume(queue=self.queueName,
                                                  no_ack=False,
                                                  consumer_tag=self.consumerTag)
@@ -550,8 +557,52 @@ class DLRThrower(Thrower):
         self.queueName = 'dlr_thrower'
         self.callback = self.dlr_throwing_callback
         self.opFactory = SMPPOperationFactory()
+        self._flow_received = 0
+        self._flow_completed = 0
+        self._flow_acked = 0
+        self._flow_requeued = 0
+        self._flow_rejected = 0
+        self._flow_unacked = 0
+        self._flow_unacked_high = 0
+        self._flow_active = 0
+        self._flow_active_high = 0
+        self._pb_inflight = 0
+        self._pb_inflight_high = 0
+        self._metrics_loop = task.LoopingCall(self._log_flow_metrics)
 
         Thrower.__init__(self, config)
+
+    @defer.inlineCallbacks
+    def addAmqpBroker(self, amqpBroker):
+        yield Thrower.addAmqpBroker(self, amqpBroker)
+        if self.config.metrics_interval > 0 and not self._metrics_loop.running:
+            self._metrics_loop.start(self.config.metrics_interval, now=False)
+
+    def _log_flow_metrics(self):
+        retry_wait = sum(timer.active() for timer in self.requeueTimers.values())
+        self.log.info(
+            'DLR flow: unacked=%s/%s active=%s/%s pb_inflight=%s/%s '
+            'received=%s completed=%s acked=%s requeued=%s rejected=%s retry_wait=%s',
+            self._flow_unacked, self._flow_unacked_high,
+            self._flow_active, self._flow_active_high,
+            self._pb_inflight, self._pb_inflight_high,
+            self._flow_received, self._flow_completed, self._flow_acked,
+            self._flow_requeued, self._flow_rejected, retry_wait)
+
+    @defer.inlineCallbacks
+    def ackMessage(self, message):
+        yield Thrower.ackMessage(self, message)
+        self._flow_acked += 1
+        self._flow_unacked = max(0, self._flow_unacked - 1)
+
+    @defer.inlineCallbacks
+    def rejectMessage(self, message, requeue=0):
+        yield Thrower.rejectMessage(self, message, requeue)
+        if requeue:
+            self._flow_requeued += 1
+        else:
+            self._flow_rejected += 1
+        self._flow_unacked = max(0, self._flow_unacked - 1)
 
     @defer.inlineCallbacks
     def http_dlr_callback(self, message):
@@ -696,7 +747,12 @@ class DLRThrower(Thrower):
 
                 yield deliverer.sendRequest(pdu, deliverer.config().responseTimerSecs)
             else:
-                r = yield self.smpps.deliverer_send_request(system_id, pdu)
+                self._pb_inflight += 1
+                self._pb_inflight_high = max(self._pb_inflight_high, self._pb_inflight)
+                try:
+                    r = yield self.smpps.deliverer_send_request(system_id, pdu)
+                finally:
+                    self._pb_inflight -= 1
                 if not r:
                     raise DeliveringFailed('Delivering failed, check %s smpps logs for more details' % system_id)
         except Exception as e:
@@ -729,12 +785,21 @@ class DLRThrower(Thrower):
 
     @defer.inlineCallbacks
     def dlr_throwing_callback(self, message):
+        self._flow_received += 1
+        self._flow_unacked += 1
+        self._flow_unacked_high = max(self._flow_unacked_high, self._flow_unacked)
+        self._flow_active += 1
+        self._flow_active_high = max(self._flow_active_high, self._flow_active)
         Thrower.throwing_callback(self, message)
 
-        if message.routing_key == 'dlr_thrower.http':
-            yield self.http_dlr_callback(message)
-        elif message.routing_key == 'dlr_thrower.smpps':
-            yield self.smpp_dlr_callback(message)
-        else:
-            self.log.error('Unknown routing_key in dlr_throwing_callback: %s', message.routing_key)
-            yield self.rejectMessage(message)
+        try:
+            if message.routing_key == 'dlr_thrower.http':
+                yield self.http_dlr_callback(message)
+            elif message.routing_key == 'dlr_thrower.smpps':
+                yield self.smpp_dlr_callback(message)
+            else:
+                self.log.error('Unknown routing_key in dlr_throwing_callback: %s', message.routing_key)
+                yield self.rejectMessage(message)
+        finally:
+            self._flow_active -= 1
+            self._flow_completed += 1
