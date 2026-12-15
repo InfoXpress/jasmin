@@ -21,12 +21,27 @@ from .listeners import SMPPClientSMListener
 
 LOG_CATEGORY = "jasmin-pb-client-mgmt"
 
+_STORE_DLR_MAP_SCRIPT = """
+for index = 1, #ARGV - 1, 2 do
+    redis.call('HSET', KEYS[1], ARGV[index], ARGV[index + 1])
+end
+return redis.call('EXPIRE', KEYS[1], ARGV[#ARGV])
+"""
+
 
 def _positive_int_env(name, default):
     value = int(os.environ.get(name, str(default)))
     if value < 1:
         raise ValueError('%s must be positive' % name)
     return value
+
+
+def _store_dlr_map(redis_client, key, values, expiry):
+    args = []
+    for field, value in values.items():
+        args.extend([field, value])
+    args.append(expiry)
+    return redis_client.eval(_STORE_DLR_MAP_SCRIPT, keys=[key], args=args)
 
 
 class ConfigProfileLoadingError(Exception):
@@ -639,7 +654,7 @@ class SMPPClientManagerPB(pb.Avatar):
                                dlr_level,
                                c.properties['message-id'],
                                connector['config'].dlr_expiry)
-                # Set values and callback expiration setting
+                # Store the mapping and expiry atomically in one Redis round trip.
                 hashKey = "dlr:%s" % (c.properties['message-id'])
                 hashValues = {'sc': 'httpapi',
                               'url': dlr_url,
@@ -647,9 +662,8 @@ class SMPPClientManagerPB(pb.Avatar):
                               'method': dlr_method,
                               'connector': dlr_connector,
                               'expiry': connector['config'].dlr_expiry}
-                self.redisClient.hmset(hashKey, hashValues).addCallback(
-                    lambda response: self.redisClient.expire(
-                        hashKey, connector['config'].dlr_expiry))
+                _store_dlr_map(
+                    self.redisClient, hashKey, hashValues, connector['config'].dlr_expiry)
         elif (isinstance(source_connector, SMPPServerProtocol) and
               SubmitSmPDU.params['registered_delivery'].receipt != RegisteredDeliveryReceipt.NO_SMSC_DELIVERY_RECEIPT_REQUESTED):
             # If submit_sm is successfully sent from a SMPPServerProtocol connector and DLR is
@@ -665,7 +679,7 @@ class SMPPClientManagerPB(pb.Avatar):
                     c.properties['message-id'],
                     SubmitSmPDU.params['registered_delivery'],
                     source_connector.factory.config.dlr_expiry)
-                # Set values and callback expiration setting
+                # Store the mapping and expiry atomically in one Redis round trip.
                 hashKey = "dlr:%s" % (c.properties['message-id'])
                 hashValues = {'sc': 'smppsapi',
                               'system_id': source_connector.system_id,
@@ -678,8 +692,8 @@ class SMPPClientManagerPB(pb.Avatar):
                               'sub_date': datetime.datetime.now(),
                               'rd_receipt': SubmitSmPDU.params['registered_delivery'].receipt,
                               'expiry': source_connector.factory.config.dlr_expiry}
-                self.redisClient.hmset(hashKey, hashValues).addCallback(
-                    lambda response: self.redisClient.expire(
-                        hashKey, source_connector.factory.config.dlr_expiry))
+                _store_dlr_map(
+                    self.redisClient, hashKey, hashValues,
+                    source_connector.factory.config.dlr_expiry)
 
         defer.returnValue(c.properties['message-id'])
